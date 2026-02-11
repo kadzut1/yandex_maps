@@ -1,71 +1,77 @@
 import time
+import re
+import requests
 import pandas as pd
-from urllib.parse import quote
-from playwright.sync_api import sync_playwright, TimeoutError
 
 
 INPUT_CSV = "stomatology_vladivostok.csv"
 OUTPUT_CSV = "stomatology_vladivostok_full.csv"
 
-BASE_URL = "https://www.list-org.com"
+
+def normalize_name(name):
+    if not isinstance(name, str):
+        return ""
+
+    name = name.upper()
+
+    remove_words = [
+        "СТОМАТОЛОГИЯ",
+        "СТОМАТОЛОГИЧЕСКАЯ",
+        "КЛИНИКА",
+        "МЕДИЦИНСКИЙ ЦЕНТР",
+        "ООО",
+        "ИП",
+        '"', "'", "«", "»"
+    ]
+
+    for w in remove_words:
+        name = name.replace(w, "")
+
+    name = re.sub(r"\s+", " ", name)
+    return name.strip()
 
 
-def search_company(page, query):
-    """
-    Поиск компании на list-org
-    """
-    search_url = (
-        f"{BASE_URL}/search?val={quote(query)}"
-        "&type=all&okato=05&sort="
-    )
-
-    page.goto(search_url, timeout=30000)
-    page.wait_for_timeout(2000)
-
-    results = page.locator("a[href*='/company/']")
-
-    if results.count() == 0:
-        return None
-
-    company_url = results.first.get_attribute("href")
-
-    if not company_url.startswith("http"):
-        company_url = BASE_URL + company_url
-
-    return company_url
-
-
-def get_inn_ogrn(page, company_url):
-
-    inn = ""
-    ogrn = ""
+def get_inn_from_egrul(name):
 
     try:
-        page.goto(company_url, timeout=30000)
+        query = normalize_name(name)
 
-        page.wait_for_selector("table", timeout=10000)
+        if not query:
+            return "", ""
 
-        # ИНН
-        inn_el = page.locator(
-            "xpath=//td[contains(text(),'ИНН')]/following-sibling::td"
+        # 1️⃣ получаем токен
+        r = requests.post(
+            "https://egrul.nalog.ru/",
+            data={"query": query},
+            timeout=10
         )
 
-        if inn_el.count():
-            inn = inn_el.first.inner_text().strip()
+        token = r.json().get("t")
+        if not token:
+            return "", ""
 
-        # ОГРН
-        ogrn_el = page.locator(
-            "xpath=//td[contains(text(),'ОГРН')]/following-sibling::td"
+        time.sleep(1)
+
+        # 2️⃣ получаем результат
+        result = requests.get(
+            f"https://egrul.nalog.ru/search-result/{token}",
+            timeout=10
         )
 
-        if ogrn_el.count():
-            ogrn = ogrn_el.first.inner_text().strip()
+        rows = result.json().get("rows", [])
+        if not rows:
+            return "", ""
 
-    except TimeoutError:
-        print("Timeout при открытии компании")
+        company = rows[0]
 
-    return inn, ogrn
+        inn = company.get("i", "")
+        ogrn = company.get("o", "")
 
+        return inn, ogrn
+
+    except Exception as e:
+        print("Ошибка ЕГРЮЛ:", e)
+        return "", ""
 
 def main():
 
@@ -77,51 +83,31 @@ def main():
     if "OGRN" not in df.columns:
         df["OGRN"] = ""
 
-    with sync_playwright() as p:
+    total = len(df)
 
-        browser = p.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
+    for i, row in df.iterrows():
 
-        total = len(df)
+        name = str(row.get("name", ""))
 
-        for i, row in df.iterrows():
+        print(f"{i+1}/{total} -> {name}")
 
-            name = str(row["name"])
-            address = str(row.get("address", ""))
+        inn, ogrn = get_inn_from_egrul(name)
 
-            print(f"{i+1}/{total}: {name}")
+        df.at[i, "INN"] = inn
+        df.at[i, "OGRN"] = ogrn
 
-            company_url = None
+        print("INN:", inn)
 
-            # -------- 1 попытка: name + address --------
-            company_url = search_company(
-                page, f"{name} {address}"
-            )
+        # чтобы не получить бан от ФНС
+        time.sleep(1.2)
 
-            # -------- 2 попытка: только name --------
-            if not company_url:
-                print("Нет результата, ищем только по названию...")
-                company_url = search_company(page, name)
-
-            if company_url:
-                inn, ogrn = get_inn_ogrn(page, company_url)
-                df.at[i, "INN"] = inn
-                df.at[i, "OGRN"] = ogrn
-            else:
-                print("Компания не найдена")
-
-            time.sleep(2)
-
-            # автосохранение
-            if (i + 1) % 5 == 0:
-                df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
-                print("Сохранено...")
-
-        browser.close()
+        # автосохранение
+        if (i + 1) % 10 == 0:
+            df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+            print("Сохранено...")
 
     df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
-    print("Готово!")
+    print("✅ Готово!")
 
 
 if __name__ == "__main__":
